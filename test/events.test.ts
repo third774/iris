@@ -4,8 +4,9 @@ import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:https'
-import { createServer as mailbox } from 'node:net'
-import { tmpdir, userInfo } from 'node:os'
+import { createServer as tlsServer, type TLSSocket } from 'node:tls'
+import { init, issue, serverKeys } from '../src/identity.ts'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 
@@ -15,12 +16,15 @@ import { Effect } from 'effect'
 async function fixture(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), 'iris-events-'))
   const env = process.env
-  process.env = { ...env, HOME: home, IRIS_OWNER: userInfo().username, IRIS_SOCKET: `iris.test.${randomBytes(8).toString('hex')}` }
+  process.env = { ...env, HOME: home, IRIS_PROFILE_DIR:join(home,'profile'), IRIS_SOCKET: `iris.test.${randomBytes(8).toString('hex')}` }
   t.after(() => {
     process.env = env
     rmSync(home, { recursive: true, force: true })
   })
-  const state = join(home, '.local/state/iris-mcp/subscription.json')
+  const root = join(home,'broker')
+  init(root)
+  issue(root,join(home,'profile'))
+  const state = join(home, 'profile/subscription.json')
   const key = join(home, 'key.pem')
   const cert = join(home, 'cert.pem')
   execFileSync('openssl', ['req', '-newkey', 'rsa:2048', '-x509', '-nodes', '-days', '1',
@@ -130,9 +134,9 @@ test('worker watches, retries failed delivery without ack and exposes only pendi
   const calls: unknown[] = []
   const rows = [{ seq: 21, text: 'private sample' }, { seq: 8, sender: 'private user' }]
   const replies = [{ wake: true }, [], { wake: true }, rows, { wake: true }, rows, { wake: false }]
-  const server = mailbox(socket => {
+  const server = tlsServer(serverKeys(join(process.env.HOME!,'broker')), (socket:TLSSocket) => {
     socket.once('data', bytes => {
-      calls.push(JSON.parse(bytes.toString()))
+      calls.push(JSON.parse(bytes.toString()).query)
       response.status = calls.length === 4 ? 503 : 200
       socket.end(JSON.stringify(replies.shift()) + '\n')
     })
@@ -157,9 +161,9 @@ test('expiry during watch stops the worker without fetching mailbox data', async
   const { state, params, received } = await fixture(t)
   await rpc('events/subscribe', params)
   const calls: unknown[] = []
-  const server = mailbox(socket => {
+  const server = tlsServer(serverKeys(join(process.env.HOME!,'broker')), (socket:TLSSocket) => {
     socket.once('data', bytes => {
-      calls.push(JSON.parse(bytes.toString()))
+      calls.push(JSON.parse(bytes.toString()).query)
       writeFileSync(state, JSON.stringify({ ...params.delivery, expires: Date.now() / 1000 - 1 }))
       socket.end('{"wake":true}\n')
     })

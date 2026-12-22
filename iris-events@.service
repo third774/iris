@@ -2,7 +2,7 @@
 Description=Iris wake listener (no inbox poll)
 After=iris-mailbox.service
 [Service]
-EnvironmentFile=%h/.config/iris.env
+EnvironmentFile=%h/.config/iris/%i.env
 ExecStart=/usr/bin/env node %h/iris/src/main.ts listen
 Restart=always
 RestartSec=10

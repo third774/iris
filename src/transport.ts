@@ -1,20 +1,18 @@
-import { execFileSync } from 'node:child_process'
 import { Effect } from 'effect'
-import { createServer, Socket } from 'node:net'
-import { mkdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { connect, createServer, type TLSSocket as Socket } from 'node:tls'
 import { join } from 'node:path'
 import { Store } from './store.ts'
-import { peerUid } from './credentials.ts'
+import { allowed, brokerDir, grant, profile, profileDir, serverKeys } from './identity.ts'
+import { bootstrap, checkBinding, requestAdmission } from './enrollment.ts'
+import { existsSync } from 'node:fs'
 
-const address = () => '\0' + (process.env.IRIS_SOCKET ?? 'iris.local.v2')
+const address = () => '\0' + (process.env.IRIS_SOCKET ?? 'iris.local.v4')
 const pack = (value: unknown) => JSON.stringify(value) + '\n'
-const owner = () => process.env.IRIS_OWNER ?? 'iris-a'
 const asError = (cause: unknown) => cause instanceof Error ? cause : new Error(String(cause))
 
 function reply(socket: Socket, value: unknown) {
   socket.end(pack(value))
-  socket.destroySoon()
+  socket.once('finish', () => socket.destroy())
 }
 
 // Exactly one JSON line per connection. Bound bytes, not JS code units.
@@ -42,64 +40,51 @@ function readLine(socket: Socket, accept: (value: any) => void, fail: (error: Er
 }
 
 export function client(q: Record<string, unknown>): Effect.Effect<any, Error> {
+  return Effect.suspend(()=>{
+    const pin=process.env.IRIS_BROKER_PIN
+    if(!pin || existsSync(join(profileDir(),'identity.json'))) return authenticated(q)
+    if(q.op!=='ping' && q.op!=='register') return Effect.fail(new Error('Enrollment required'))
+    // Certificate discovery only. Never write to this connection; reconnect with full TLS checks.
+    return Effect.callback<void,Error>(resume=>{
+      const socket=connect({path:address(),servername:'iris.local',rejectUnauthorized:false,minVersion:'TLSv1.3'},()=>{
+        resume(Effect.try({try:()=>bootstrap(socket.getPeerCertificate().raw,pin),catch:asError}))
+        socket.destroy()
+      })
+      socket.setTimeout(5000,()=>socket.destroy(new Error('Enrollment timed out')))
+      socket.once('error',e=>resume(Effect.fail(e)))
+      return Effect.sync(()=>{socket.destroy()})
+    }).pipe(Effect.flatMap(()=>authenticated(q)))
+  })
+}
+function authenticated(q:Record<string,unknown>):Effect.Effect<any,Error> {
   return Effect.callback(resume => {
-    const socket = new Socket()
-    function fail(error: Error) {
-      socket.destroy()
+    let socket: Socket | undefined
+    const fail = (error:Error) => {
+      socket?.destroy()
       resume(Effect.fail(error))
     }
-    socket.on('error', fail)
     try {
-      const expected = uid(owner())
-      if (q.op !== 'watch') socket.setTimeout(5000, () => fail(new Error('request timed out')))
-      socket.connect(address(), () => {
-        try {
-          if (peerUid(socket) !== expected) throw new Error('server is not Iris owner')
-          socket.write(pack(q))
-          readLine(socket, value => {
-            socket.destroy()
-            resume(Effect.succeed(value))
-          }, fail)
-        } catch (error) { fail(asError(error)) }
+      const {token,ca} = profile()
+      const connection = connect({path:address(),servername:'iris.local',ca,rejectUnauthorized:true,minVersion:'TLSv1.3'},()=>{
+        if (q.op === 'watch') connection.setTimeout(0)
+        connection.write(pack({token,query:q}))
+        readLine(connection,value=>{
+          connection.destroy()
+          resume(Effect.succeed(value))
+        },fail)
       })
-    } catch (error) { fail(asError(error)) }
-    return Effect.sync(() => { socket.destroy() })
+      socket=connection
+      connection.on('error',fail)
+      connection.setTimeout(5000,()=>fail(new Error('request timed out')))
+    } catch(error) { fail(asError(error)) }
+    return Effect.sync(()=>{ socket?.destroy() })
   })
 }
 
-function uid(name: string): number {
-  const output = execFileSync('/usr/bin/id', ['-u', '--', name], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000,
-  }).trim()
-  if (!/^\d+$/.test(output) || Number(output) >= 0xffffffff) throw new Error('invalid UID')
-  return Number(output)
-}
-
-function accounts() {
-  const first = owner()
-  const multi = process.env.IRIS_USERS !== undefined
-  const names = process.env.IRIS_USERS?.split(',').map(name => name.trim()) ??
-    [first, process.env.IRIS_PEER ?? 'iris-b']
-  if (names.length < 2 || names.includes('') || !names.includes(first) || new Set(names).size !== names.length) {
-    throw new Error('Iris requires distinct accounts including IRIS_OWNER')
-  }
-  const users = [first, ...names.filter(name => name !== first)]
-  const byUid = new Map(users.map(name => [uid(name), name]))
-  if (byUid.size !== users.length) throw new Error('Iris accounts require distinct UIDs')
-  if (byUid.get(process.getuid!()) !== first) throw new Error('broker must run as owner')
-  return { users, byUid, multi }
-}
-
 function openBroker() {
-  const { users, byUid, multi } = accounts()
-  const root = join(process.env.HOME ?? homedir(), '.local/state/iris')
-  const mask = process.umask(0o077)
-  let store: Store
-  try {
-    mkdirSync(root, { recursive: true, mode: 0o700 })
-    store = new Store(join(root, 'mail.db'), users, multi, process.env.IRIS_PEER)
-  } finally { process.umask(mask) }
-
+  const root=brokerDir()
+  const keys=serverKeys(root)
+  const store=new Store(join(root,'mail.db'),id=>allowed(root,id),true)
   const sockets = new Set<Socket>()
   const watchers = new Map<string, Socket>()
   let retry: NodeJS.Timeout | undefined
@@ -128,7 +113,7 @@ function openBroker() {
     if (next !== Infinity) retry = setTimeout(notify, Math.min(next * 1000, 0x7fffffff))
   }
 
-  const server = createServer(socket => {
+  const server = createServer({...keys,minVersion:'TLSv1.3',handshakeTimeout:3000},socket => {
     sockets.add(socket)
     socket.once('close', () => sockets.delete(socket))
     socket.on('error', () => socket.destroy())
@@ -137,10 +122,15 @@ function openBroker() {
       if (socket.writableEnded) socket.destroy()
       else failed()
     })
-    let user: string | undefined
-    try { user = byUid.get(peerUid(socket)) } catch { socket.destroy(); return }
-    if (user === undefined) { socket.destroy(); return }
-    readLine(socket, q => {
+    readLine(socket, envelope => {
+      const q = envelope?.query
+      let user:string
+      try { user=grant(root,envelope?.token) }
+      catch {
+        if(!q || typeof q!=='object') throw new Error('Invalid request')
+        return reply(socket,requestAdmission(root,envelope?.token,q,(id,name)=>store.canEnroll(id,name)))
+      }
+      if(q?.op==='register') checkBinding(root,user,q.handle)
       if (socket.writableEnded) return
       if (!q || typeof q !== 'object' || Array.isArray(q)) throw new Error('invalid request')
       if (q.op === 'watch') {

@@ -13,8 +13,15 @@ export class Store {
   private readonly users: readonly string[];
   private readonly multi: boolean;
 
-  constructor(path: string, users: readonly string[], multi: boolean, legacyPeer?: string) {
-    if (users.length < 2 || (!multi && users.length !== 2) ||
+  private readonly allowed: (id:string)=>boolean;
+  private readonly credentials: boolean;
+
+  constructor(path: string, membership: readonly string[] | ((id:string)=>boolean), multi: boolean, legacyPeer?: string) {
+    const users = typeof membership === 'function' ? [] : membership;
+    this.credentials = typeof membership === 'function';
+    this.allowed = typeof membership === 'function' ? membership : id => this.users.includes(id);
+    if (this.credentials && !multi) throw new Error('explicit routing required');
+    if ((!this.credentials && users.length < 2) || (!multi && users.length !== 2) ||
         new Set(users).size !== users.length || users.some(u => !u)) {
       throw new Error('invalid Iris accounts');
     }
@@ -22,6 +29,7 @@ export class Store {
     this.multi = multi;
     this.db = new DatabaseSync(path, { timeout: 5000 });
     try {
+      this.db.function('active_sender', { directOnly: true }, id => this.allowed(String(id)) ? 1 : 0);
       this.db.exec('PRAGMA synchronous=FULL');
       this.transaction(() => this.init(legacyPeer));
     } catch (error) {
@@ -49,7 +57,8 @@ export class Store {
   private init(legacyPeer?: string): void {
     const db = this.db;
     const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
-    if (version > 3 || version < 0 || (version === 3 && !this.multi)) {
+    const fresh = version === 0 && !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get();
+    if (this.credentials ? (!fresh && version !== 4) : (version > 3 || version < 0 || (version === 3 && !this.multi))) {
       throw new Error('incompatible Iris database');
     }
     db.exec(`CREATE TABLE IF NOT EXISTS mail(sender TEXT,id TEXT,created INTEGER,
@@ -61,7 +70,9 @@ export class Store {
     if (this.multi) {
       db.exec(`CREATE TABLE IF NOT EXISTS agents(
         account TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL COLLATE NOCASE)`);
-      if (version < 3) this.migratePair(version, legacyPeer);
+      if (this.credentials && fresh) {
+        db.exec(`ALTER TABLE mail ADD COLUMN recipient TEXT; DROP TABLE events; ${createEvents}; PRAGMA user_version=4`);
+      } else if (version < 3) this.migratePair(version, legacyPeer);
     } else if (version === 0) {
       for (const sender of this.users) {
         const dest = this.users[sender === this.users[0] ? 1 : 0]!;
@@ -124,25 +135,32 @@ export class Store {
     return row ? String(row.handle) : null;
   }
 
+  canEnroll(id:string, handle:unknown): boolean {
+    return this.credentials && typeof handle==='string' && handlePattern.test(handle) &&
+      !this.db.prepare('SELECT 1 FROM agents WHERE account=? OR handle=?').get(id,handle)
+  }
+
   canWatch(user: string): boolean {
-    return this.users.includes(user) && (!this.multi || !!this.registered(user));
+    return this.allowed(user) && (!this.multi || !!this.registered(user));
   }
 
   claim(user: string, now: number): { ready: boolean; delay: number | null } {
     if (!this.canWatch(user)) throw new Error('unauthorized');
     return this.transaction(() => {
-      const due = this.db.prepare('SELECT min(due) AS due FROM events WHERE recipient=?').get(user)?.due;
+      // Completed replies remain actionable via status even after peer revocation.
+      const visible = this.multi ? " AND (kind='reply' OR active_sender(sender))" : '';
+      const due = this.db.prepare('SELECT min(due) AS due FROM events WHERE recipient=?' + visible).get(user)?.due;
       if (due == null) return { ready: false, delay: null };
       if (Number(due) > now) return { ready: false, delay: Number(due) - now };
       this.db.prepare(`UPDATE events SET due=?+min(3600,120*(1<<min(tries,5))),tries=tries+1
-        WHERE recipient=? AND due<=?`).run(now, user, now);
+        WHERE recipient=? AND due<=?` + visible).run(now, user, now);
       return { ready: true, delay: null };
     });
   }
 
   handle(user: string, q: Query): unknown {
-    if (!this.users.includes(user)) throw new Error('unauthorized');
-    const peer = this.users[user === this.users[0] ? 1 : 0]!;
+    if (!this.allowed(user)) throw new Error('unauthorized');
+    const peer = this.multi ? "" : this.users[user === this.users[0] ? 1 : 0]!;
     if (!this.multi && (
       (q.op === 'send' && Object.hasOwn(q, 'to') && q.to !== peer) ||
       ((q.op === 'request' || q.op === 'reply') && Object.hasOwn(q, 'sender') && q.sender !== peer)
@@ -174,18 +192,18 @@ export class Store {
         }
         return { handle: name };
       }
-      if (op === 'ping') return { as: user, handle: me, multi: true };
+      if (op === 'ping') return { as: this.credentials ? me : user, handle: me, multi: true };
       if (!me) return { error: 'registration required' };
       if (op === 'peers') {
         return db.prepare('SELECT account,handle FROM agents ORDER BY handle').all()
-          .filter(r => r.account !== user && this.users.includes(String(r.account)))
+          .filter(r => r.account !== user && this.allowed(String(r.account)))
           .map(r => r.handle);
       }
       if (op === 'send' || op === 'request' || op === 'reply') {
         const name = op === 'send' ? q.to : q.sender;
         const peer = typeof name === 'string' && handlePattern.test(name)
           ? db.prepare('SELECT account,handle FROM agents WHERE handle=?').get(name) : undefined;
-        if (!peer || peer.account === user || !this.users.includes(String(peer.account))) {
+        if (!peer || peer.account === user || !this.allowed(String(peer.account))) {
           return { error: 'unknown peer' };
         }
         dest = String(peer.account);
@@ -195,7 +213,7 @@ export class Store {
     if (op === 'ping') return { as: user, peer: dest };
     if (op === 'events') {
       return db.prepare(this.multi ? `SELECT seq,kind,id,handle AS sender FROM events JOIN agents ON account=sender
-        WHERE recipient=? ORDER BY seq LIMIT 64`
+        WHERE recipient=? AND (kind='reply' OR active_sender(events.sender)) ORDER BY seq LIMIT 64`
         : 'SELECT seq,kind,id FROM events WHERE recipient=? ORDER BY seq LIMIT 64').all(user).map(row => ({ ...row }));
     }
     if (op === 'ack') {
@@ -206,7 +224,7 @@ export class Store {
     }
     if (op === 'inbox') {
       return db.prepare(this.multi ? `SELECT id,handle AS sender,created,body FROM mail JOIN agents ON account=sender
-        WHERE recipient=? AND answer IS NULL ORDER BY created LIMIT 4`
+        WHERE recipient=? AND answer IS NULL AND active_sender(mail.sender) ORDER BY created LIMIT 4`
         : 'SELECT id,sender,created,body FROM mail WHERE sender=? AND answer IS NULL ORDER BY created LIMIT 4')
         .all(this.multi ? user : dest).map(row => ({ ...row }));
     }

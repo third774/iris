@@ -1,6 +1,8 @@
 import { Effect } from 'effect'
 import { NodeRuntime } from '@effect/platform-node'
+import { brokerDir, init, issue } from './identity.ts'
 import { serve, client } from './transport.ts'
+import { decide, pending, revoke } from './enrollment.ts'
 import { adapter } from './mcp.ts'
 import { notify, eventRequest } from './events.ts'
 import { execFile } from 'node:child_process'
@@ -26,12 +28,20 @@ const listen = Effect.gen(function*() {
 })
 function program() {
   switch (process.argv[2]) {
+    case 'init': return Effect.try(() => init(brokerDir()))
+    case 'issue': return Effect.try(() => {
+      if (!process.argv[3]?.startsWith('/')) throw new Error('Pass a new absolute profile directory')
+      console.log('Grant ID:', issue(brokerDir(),process.argv[3]))
+    })
+    case 'pending': return Effect.try(()=>console.log(JSON.stringify(pending(brokerDir()))))
+    case 'approve': case 'decline': return Effect.try(()=>console.log(decide(brokerDir(),process.argv[3],process.argv[4],process.argv[2]==='approve')))
+    case 'revoke': return Effect.try(()=>console.log(revoke(brokerDir(),process.argv[3],process.argv[4])))
     case 'serve': return serve
     case 'notify': return notify
     case 'notice': return notice
     case 'listen': return listen
     case undefined: return adapter(client,eventRequest)
-    default: return Effect.fail(new Error('Expected serve, notify, listen, notice or no arguments (MCP)'))
+    default: return Effect.fail(new Error('Expected init, issue, pending, approve, decline, revoke, serve, notify, listen, notice or no arguments (MCP)'))
   }
 }
 NodeRuntime.runMain(program())

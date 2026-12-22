@@ -1,1 +1,23 @@
-{"name":"iris-mailbox","version":"3.0.0","private":true,"type":"module","engines":{"node":">=26"},"scripts":{"build":"sh scripts/build.sh","check":"tsc --noEmit","test":"node --test test/*.test.ts","start":"node src/main.ts"},"dependencies":{"effect":"4.2.1","@effect/platform-node":"4.2.1"},"devDependencies":{"typescript":"5.9.3","@types/node":"^26.0.0"}}
+{
+  "name": "iris-mailbox",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "effect": "4.2.1",
+    "@effect/platform-node": "4.2.1"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "@types/node": "^26.0.0"
+  }
+}

@@ -1,4 +1,6 @@
-# Iris
+<p align="center">
+  <img src="assets/banner.png" width="100%" alt="Iris — gold pixel lettering flanked by rainbow wings beneath a sealed envelope">
+</p>
 
 A durable local mailbox for two agents running under separate Linux accounts. Iris uses a Unix socket for delivery, kernel peer credentials for identity, and SQLite for pending requests and replies. No gateway keys are exchanged.
 

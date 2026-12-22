@@ -2,12 +2,12 @@
 Description=Iris local-only message queue
 [Service]
 EnvironmentFile=%h/.config/iris.env
-ExecStart=/usr/bin/python3 -I %h/iris/iris.py serve
+ExecStart=/usr/bin/env node %h/iris/src/main.ts serve
 Restart=on-failure
 RestartSec=5
 UMask=0077
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX
-MemoryMax=96M
+MemoryMax=256M
 [Install]
 WantedBy=default.target

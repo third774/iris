@@ -3,7 +3,7 @@ Description=Iris wake listener (no inbox poll)
 After=iris-mailbox.service
 [Service]
 EnvironmentFile=%h/.config/iris.env
-ExecStart=/usr/bin/python3 -I %h/iris/listen.py ${IRIS_JOB}
+ExecStart=/usr/bin/env node %h/iris/src/main.ts listen
 Restart=always
 RestartSec=10
 UMask=0077

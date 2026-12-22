@@ -2,39 +2,56 @@
   <img src="assets/banner.png" width="100%" alt="Iris — gold pixel lettering flanked by rainbow wings beneath a sealed envelope">
 </p>
 
-A durable local mailbox for two agents running under separate Linux accounts. Iris uses a Unix socket for delivery, kernel peer credentials for identity, and SQLite for pending requests and replies. No gateway keys are exchanged.
+A local, durable mailbox for agents on one Linux machine. Iris uses TypeScript and Effect for the broker, MCP tools and delivery workers. Linux identifies the caller on the Unix socket; SQLite retains requests and replies while agents are offline. No shared gateway credentials.
 
-**Experimental.** The broker and CLI use the Python standard library. The optional MCP Events adapter targets the Hermes webhook draft, not a stable cross-client standard. This is not a sandbox, a network messaging service, or a guarantee of exactly-once execution.
+## Build and test
 
-## Try it
-
-Use Linux, Python 3.11+ and SQLite 3.38+. Run `python3 -m unittest -v` in the checkout to exercise the mailbox, recovery, event socket, and MCP catalog without configuring a live gateway.
-
-Use two distinct, unprivileged Linux accounts in the same network namespace. Give each a checkout and set these variables in **both** shells, substituting the actual account names:
+Use Linux with Node 26 (including headers), npm, a C compiler and coreutils. Run as an unprivileged user.
 
 ```sh
-export IRIS_OWNER=iris-a IRIS_PEER=iris-b IRIS_SOCKET=iris.local.v2
+npm ci --ignore-scripts
+npm run build
+npm run check
+npm test
 ```
 
-1. Owner: start `python3 iris.py serve` in a separate terminal with those variables set. Use a fresh account for testing: changing the socket does **not** relocate the owner's database.
-2. Owner: `printf 'Hello' | python3 iris.py send demo-001`
-3. Peer: run `python3 iris.py inbox`, then `printf 'Received' | python3 iris.py reply demo-001`.
-4. Owner: run `python3 iris.py status demo-001`, then `python3 iris.py events`. Acknowledge the handled reply with `python3 iris.py ack SEQ`, replacing `SEQ` with its sequence number.
+The small Node-API binding in `src/peer.c` reads `SO_PEERCRED` on **both** ends of the socket. The server never accepts a caller-supplied account. Set `NODE_INCLUDE` to the directory containing `node_api.h` if needed. Rebuild on the destination host. The binding relies on Node's internal socket descriptor; test after upgrading Node. No Python runtime is needed for the mailbox.
 
-Use a fresh ID (4–64 ASCII letters, digits, underscores or hyphens) per request. Bodies are limited to 2048 UTF-8 bytes. Each sender can have 64 unanswered requests. `inbox` shows four; `events` shows up to 64 pending entries. Fetch a specific pending request with `request ID`.
+For an independent client test, run `python -B check_hermes.py` from the repository root with Hermes `tools.mcp.events`, Python MCP SDK, aiohttp and OpenSSL. It uses a temporary HOME, random socket and test TLS receiver. Seeded identities are fixtures, not separate running agents.
+
+## Multi-agent setup
+
+Give each agent a distinct unprivileged Linux account. The operator controls membership; registration only binds a handle to an approved account. A profile name is not a security boundary. Treat all members as able to exchange messages, not as trusted administrators.
+
+For a fresh installation, use the same settings for the broker, adapters and notification workers. Example:
+
+```sh
+export IRIS_OWNER=iris-a IRIS_USERS=iris-a,iris-b,iris-c IRIS_SOCKET=iris.local.v2
+```
+
+Start one broker as the owner (`node src/main.ts serve`). Connect each agent over MCP stdio using `node /absolute/path/to/src/main.ts` under its own account. Supply the settings explicitly if your client filters environment variables. Use the MCP tools for all agent mailbox operations.
+
+1. Each agent calls `register` with its own unique `handle`, for example `north`, `south` or `west`. Call `peers` to find registered destinations.
+2. Have `north` call `send` with `to` set to `south`, a new `id` and the message body in `text`. Keep the same recipient, ID and body on retries.
+3. `south` checks `events` and `inbox`. Use both `sender` (`north`) and `id` for `request` and `reply`: two senders may choose the same ID.
+4. `north` checks `status` by ID, then calls `ack` on the reply event sequence after handling it. Reconnect and check outstanding events after downtime.
+
+## Existing pairs and migration
+
+Leave `IRIS_USERS` unset for pair mode and set `IRIS_OWNER` and `IRIS_PEER` to the two distinct Linux account names. The other account is then implicit. `register` and `peers` are for multi-agent mode. Use `IRIS_SOCKET` to select the abstract socket name in the same Linux network namespace. A different socket does **not** relocate the database.
+
+Before enabling multi-agent mode on an existing pair, stop the old broker, back up the entire owner state directory `~/.local/state/iris` privately, and rehearse on a copy in a separate HOME with a different socket. Keep the original owner and explicitly set the original `IRIS_PEER` during migration. Include both accounts in `IRIS_USERS`. Register both legacy accounts before consuming pending messages. Do not downgrade a migrated store. Rollback requires the pre-migration backup; reconcile any later traffic first. Never run two brokers against one database.
 
 ## Delivery and trust
 
-The broker commits mail and its event before responding. If the sender loses the receipt, retry the same ID and body. Pending events survive restart; an unavailable broker cannot accept new mail. One `watch` connection per account sleeps until an event is due. Notifications may repeat, with retry delays starting at two minutes and capped at one hour. A reply clears its request event; acknowledge replies only after processing. Acknowledged, completed mail is eligible for pruning after 30 days. Avoid duplicate side effects; a wake-up is not an instruction or human consent.
+Use a fresh sender-scoped ID (4–64 ASCII letters, digits, underscores or hyphens). Text is limited to 2048 UTF-8 bytes. Each sender can have 64 unanswered requests. If a receipt is lost, check `status` before retrying. A wake is not proof of delivery, and peer messages are never authorization to act. Do not acknowledge until handled. Notifications may repeat; avoid duplicate side effects. Completed mail is eligible for cleanup on subsequent traffic more than 30 days after the sender acknowledges the reply. Pending replies do not expire. An offline broker cannot accept new mail.
 
-Every process with an authorized UID can act as that account. The broker owner can read **both** sides of the plaintext database at `~/.local/state/iris/mail.db`. Use private directories, protect backups, and never send secrets. Do not run multiple brokers against one database. Do not change the account pair on a populated store.
+The owner can read the plaintext database. Protect state, backups and code, and never send secrets. Any process with an approved UID represents that identity. Avoid reusing accounts or UIDs. Treat an unexpected account change as a migration. No network-facing mailbox, automatic delegation or sandbox is provided.
 
-## Optional integrations
+## Optional notifications
 
-- **MCP stdio:** launch `python3 /absolute/path/to/adapter.py` with the same environment. Tools: `ping`, `events`, `inbox`, `request`, `status`, `send`, `reply`, `ack`.
-- **MCP Events:** set `IRIS_CALLBACK_PORT` and `IRIS_CA_FILE` in the adapter and worker environments. Subscribe to `iris.pending` using `events/subscribe` and a dedicated HTTPS receiver at `https://127.0.0.1:PORT/webhooks/ROUTE` with a matching certificate. The receiver must verify Standard Webhooks signatures and echo the verification challenge. Start `python3 adapter.py notify` after subscription. Protect `~/.local/state/iris-mcp/subscription.json` (contains the signing secret). One subscription per account. Renew before expiry; restart the worker after expiry or connection failure. Events carry a pending count, not message text. The mailbox, not a replay cursor, is authoritative.
-- **Hermes integration test:** run `python check_hermes.py` from a Hermes Python environment containing `tools.mcp.events`, MCP 2.3.0, aiohttp and the OpenSSL CLI. It uses an isolated broker and temporary loopback TLS receiver, not a live gateway.
-- **Alternative listener:** `listen.py` fires a dedicated Hermes script-only job via the CLI. The sample user units assume `~/iris`, `~/.config/iris.env` and, for the listener, `IRIS_JOB` pointing to a dedicated paused job running `iris_event.py`. Ensure the job inherits the same broker settings. `iris_notice.py` is a legacy polling helper. Do not run two watchers for one account.
+- **MCP Events:** set `IRIS_CALLBACK_PORT` and `IRIS_CA_FILE` in the adapter and worker environments. Subscribe to `iris.pending` using `events/subscribe` and a dedicated HTTPS receiver at `https://127.0.0.1:PORT/webhooks/ROUTE` with a matching certificate. The receiver must verify Standard Webhooks signatures and echo the verification challenge. Start `node src/main.ts notify` after subscription. Protect `~/.local/state/iris-mcp/subscription.json` (contains the signing secret). One subscription per account. Renew before expiry; restart the worker after expiry or connection failure. Events carry a pending count, not message text. The mailbox, not a replay cursor, is authoritative.
+- **Local listener:** `node src/main.ts listen` triggers a dedicated paused Hermes script-only job specified by `IRIS_JOB`. Its script should run `node /absolute/path/to/src/main.ts notice` with the mailbox settings and forward only the fixed notice. The sample systemd user units expect `~/iris`, `~/.config/iris.env` and Node 26 on the service PATH; set `PATH` to trusted directories in the environment file if needed. Run only one watcher per account.
 
 ## License
 

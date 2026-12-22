@@ -7,11 +7,10 @@ import json
 import os
 import pathlib
 import pwd
+import shutil
 import secrets
-import sqlite3
 import ssl
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -20,10 +19,17 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from tools.mcp.events import _new_secret, _send, _subscribe_params
 
-import iris
+
+NODE = shutil.which('node')
+assert NODE, 'Install Node 26 first'
 
 
-async def check(root):
+def seed(root, env, multi):
+    (root / '.local/state').mkdir(parents=True, mode=0o700)
+    subprocess.run([NODE, 'scripts/seed-test.ts', str(root)], env=env, check=True)
+
+
+async def check(root, multi):
     cert = str(root / "cert.pem")
     key = str(root / "key.pem")
     secret = _new_secret()
@@ -80,38 +86,66 @@ async def check(root):
     site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=tls)
     await site.start()
     port = runner.addresses[0][1]
+    owner = pwd.getpwuid(os.getuid()).pw_name
     env = dict(
         HOME=str(root),
+        PYTHONDONTWRITEBYTECODE="1",
         IRIS_SOCKET="iris.test." + secrets.token_hex(8),
-        IRIS_OWNER=pwd.getpwuid(os.getuid()).pw_name,
-        IRIS_PEER="sample-peer",
+        IRIS_OWNER=owner,
         IRIS_CALLBACK_PORT=str(port),
         IRIS_CA_FILE=cert,
     )
-    folder = root / ".local/state/iris"
-    folder.mkdir(parents=True, mode=0o700)
-    db = sqlite3.connect(folder / "mail.db")
-    iris.init(db)
-    iris.USERS = (env["IRIS_OWNER"], env["IRIS_PEER"])
-    with db:
-        iris.handle(
-            db, iris.USERS[1], dict(op="send", id="sample", text="private sample")
-        )
-    db.close()
-    broker = subprocess.Popen([sys.executable, "iris.py", "serve"], env=env)
+    peers = [p.pw_name for p in pwd.getpwall() if p.pw_uid != os.getuid() and 0 < p.pw_uid < 1000 and p.pw_name in ('daemon','nobody','bin','sys')]
+    assert len(peers) >= 2, 'Need two distinct system accounts for isolated test'
+    if multi:
+        env['IRIS_USERS'] = ','.join([owner,*peers[:2]])
+    else:
+        env["IRIS_PEER"] = peers[0]
+    seed(root, env, multi)
+    broker = subprocess.Popen([NODE, "src/main.ts", "serve"], env=env)
     worker = None
     try:
+        # Allow the broker to bind before the first client request.
+        for _ in range(100):
+            if broker.poll() is not None:
+                raise RuntimeError('Broker stopped')
+            try:
+                _, writer = await asyncio.open_unix_connection('\0' + env['IRIS_SOCKET'])
+                writer.close()
+                await writer.wait_closed()
+                break
+            except OSError:
+                await asyncio.sleep(.05)
+        else:
+            raise TimeoutError('Broker not ready')
         async with (
             stdio_client(
                 StdioServerParameters(
-                    command=sys.executable, args=["adapter.py"], env=env
+                    command=NODE, args=["src/main.ts"], env=env
                 )
             ) as (r, w),
             ClientSession(r, w) as s,
         ):
             await s.initialize()
-            assert len((await s.list_tools()).tools) == 8
-            assert not (await s.call_tool("ping", {})).is_error
+
+            async def call(name, **args):
+                result = await s.call_tool(name, args)
+                assert not result.is_error, result.content
+                return json.loads(result.content[0].text)
+
+            tools = {t.name for t in (await s.list_tools()).tools}
+            assert len(tools) == 10 and {"register", "peers"} <= tools
+            assert (await call("ping"))["as"] == owner
+            if multi:
+                assert (await call("register", handle="local"))["handle"] == "local"
+                assert await call("peers") == ["first", "second"]
+                sent = await call("send", id="outgoing", text="hello", to="second")
+                assert sent["to"] == "second"
+                missing = await s.call_tool("send", dict(id="fail", text="no target"))
+                assert missing.is_error
+            else:
+                await call("send", id="outgoing", text="hello")
+            assert (await call("status", id="outgoing"))["answer"] is None
             assert (await _send(s, "events/list", {}))["events"][0][
                 "name"
             ] == "iris.pending"
@@ -125,20 +159,24 @@ async def check(root):
                 {},
             )
             assert "refreshBefore" in await _send(s, "events/subscribe", params)
-            worker = subprocess.Popen([sys.executable, "adapter.py", "notify"], env=env)
+            worker = subprocess.Popen([NODE, "src/main.ts", "notify"], env=env)
             await asyncio.wait_for(received.wait(), 8)
-            assert (
-                json.loads((await s.call_tool("events", {})).content[0].text)[0]["id"]
-                == "sample"
-            )
-            assert not (
-                await s.call_tool("reply", dict(id="sample", text="received"))
-            ).is_error
-            assert json.loads((await s.call_tool("events", {})).content[0].text) == []
+            (event,) = await call("events")
+            assert event["id"] == "sample"
+            request = dict(id="sample")
+            if multi:
+                assert event["sender"] == "first"
+                request["sender"] = event["sender"]
+            assert (await call("request", **request))["body"] == "private sample"
+            await call("reply", text="received", **request)
+            assert await call("events") == []
+            assert await call("inbox") == []
             await _send(s, "events/unsubscribe", params)
             assert not (root / ".local/state/iris-mcp/subscription.json").exists()
             print(
-                "PASS: Hermes MCP client, 8 tools, verified TLS challenge, signed offline event, reply, unsubscribe"
+                "PASS:",
+                "multi" if multi else "legacy",
+                "Hermes MCP client, 10 tools, TLS challenge, signed offline event, reply, unsubscribe",
             )
     finally:
         for p in (worker, broker):
@@ -149,5 +187,6 @@ async def check(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as td:
-        asyncio.run(check(pathlib.Path(td)))
+    for multi in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            asyncio.run(check(pathlib.Path(td), multi))

@@ -11,3 +11,7 @@ __pycache__/
 .ruff_cache/
 *.log
 *.bundle
+node_modules/
+build/
+*.node
+*.tsbuildinfo

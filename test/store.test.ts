@@ -286,3 +286,41 @@ test('v0 pair recovery backfills completed answers and pending requests only onc
   s.handle(a, { op: 'ack', seq: 1 });
   assert.deepEqual(open(pair, false).handle(a, { op: 'events' }), []);
 });
+
+test('revoked senders cannot crowd out active mail or notifications', t => {
+  const grants = new Set<string>([a,b,c])
+  const s = new Store(fixture(t).path, id => grants.has(id), true)
+  t.after(() => s.close())
+  for (const id of grants) s.handle(id,{op:'register',handle:id})
+  for (let i=0;i<64;i++) s.handle(b,{op:'send',to:a,id:`prev${i}`,text:'old'})
+  assert.equal((s.handle(a,{op:'inbox'}) as unknown[]).length,4)
+  grants.delete(b)
+  s.handle(c,{op:'send',to:a,id:'live',text:'new'})
+  for (const op of ['inbox','events']) {
+    assert.deepEqual((s.handle(a,{op}) as {id:string}[]).map(row=>row.id),['live'])
+  }
+  s.handle(a,{op:'reply',sender:c,id:'live',text:'ok'})
+  assert.deepEqual(s.claim(a,2000000000),{ready:false,delay:null})
+})
+
+test('credential mode enrolls dynamically, refuses legacy ownership and hides internal IDs', t => {
+  const {path,open}=fixture(t)
+  const grants=new Set<string>([a])
+  const allow=(id:string)=>grants.has(id)
+  const store=new Store(path,allow,true)
+  try {
+    assert.deepEqual(store.handle(a,{op:'ping'}),{as:null,handle:null,multi:true})
+    store.handle(a,{op:'register', handle:'north'})
+    assert.throws(()=>store.handle(b,{op:'ping'}))
+    grants.add(b)
+    store.handle(b,{op:'register', handle:'south'})
+    assert.deepEqual(store.handle(a,{op:'peers'}),['south'])
+    grants.delete(b)
+    assert.deepEqual(store.handle(a,{op:'peers'}),[])
+    assert.equal(store.canWatch(b),false)
+  } finally {store.close()}
+  assert.throws(()=>open(), /incompatible/)
+  const legacy=fixture(t)
+  legacy.open()
+  assert.throws(()=>new Store(legacy.path,allow,true),/incompatible/)
+})

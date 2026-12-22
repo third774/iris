@@ -15,3 +15,6 @@ node_modules/
 build/
 *.node
 *.tsbuildinfo
+identity.json
+subscription.json
+grants/

@@ -1,7 +1,7 @@
 [Unit]
 Description=Iris local-only message queue
 [Service]
-EnvironmentFile=%h/.config/iris.env
+EnvironmentFile=%h/.config/iris/broker.env
 ExecStart=/usr/bin/env node %h/iris/src/main.ts serve
 Restart=on-failure
 RestartSec=5

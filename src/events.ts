@@ -1,14 +1,14 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { request } from 'node:https'
-import { homedir } from 'node:os'
+import { profileDir } from './identity.ts'
 import { dirname, join } from 'node:path'
 import { Effect } from 'effect'
 import { client } from './transport.ts'
 
 const name = 'iris.pending'
 const day = 86_400_000
-const state = () => join(process.env.HOME || homedir(), '.local/state/iris-mcp/subscription.json')
+const state = () => join(profileDir(), 'subscription.json')
 const invalid = () => new Error('Invalid request or unavailable local endpoint')
 
 type Delivery = { url: string; secret: string }

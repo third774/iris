@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.env*
+*.env
+*.db*
+*.sqlite*
+*.pem
+*.key
+*.crt
+.venv/
+.ruff_cache/
+*.log
+*.bundle
